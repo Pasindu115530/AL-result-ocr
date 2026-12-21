@@ -24,6 +24,7 @@ def generate_excel(students, output_path):
         "District Rank",
         "District",
         "Z-Score",
+        "Subject Stream",
     ]
 
     sheet.append(headers)
@@ -63,6 +64,7 @@ def generate_excel(students, output_path):
             student.get("district_rank"),
             student.get("district"),
             student.get("z_score"),
+            student.get("subject_stream"),
         ])
 
     # Header styling

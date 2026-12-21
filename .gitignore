@@ -1,0 +1,24 @@
+# Uploaded & processed images
+backend/uploads/
+backend/exports/
+*.jpg
+*.jpeg
+*.png
+
+# Database
+backend/results.db
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Node / Next.js
+node_modules/
+.next/
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
