@@ -1,0 +1,275 @@
+import os
+import json
+import sqlite3
+import uuid
+
+from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+
+from app.ocr import extract_text
+from app.extractor import extract_student
+from app.excel import generate_excel
+
+
+app = FastAPI(
+    title="Sri Lankan A/L ICT Results System",
+    version="1.0.0"
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"]
+)
+
+BASE_DIR = os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__))
+)
+
+UPLOAD_DIR = os.path.join(BASE_DIR, "uploads")
+EXPORT_DIR = os.path.join(BASE_DIR, "exports")
+DB_PATH = os.path.join(BASE_DIR, "results.db")
+
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+os.makedirs(EXPORT_DIR, exist_ok=True)
+
+
+def get_connection():
+    return sqlite3.connect(DB_PATH)
+
+
+def initialize_database():
+    with get_connection() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS results (
+                id TEXT PRIMARY KEY,
+                image_name TEXT,
+                image_path TEXT,
+                student_data TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+
+initialize_database()
+
+
+@app.get("/")
+def home():
+    return {
+        "message": "A/L ICT Results Extraction API",
+        "status": "running"
+    }
+
+
+def normalize_name(name):
+    if not name:
+        return ""
+    return " ".join(str(name).strip().upper().split())
+
+
+@app.post("/api/upload")
+async def upload_results(
+    files: list[UploadFile] = File(...)
+):
+    results = []
+
+    with get_connection() as conn:
+        existing_rows = conn.execute(
+            "SELECT student_data FROM results"
+        ).fetchall()
+
+    existing_names = {
+        normalize_name(json.loads(row[0]).get("student_name"))
+        for row in existing_rows
+    }
+    existing_names.discard("")
+
+    for file in files:
+
+        extension = os.path.splitext(
+            file.filename or ""
+        )[1].lower()
+
+        if extension not in [".jpg", ".jpeg", ".png"]:
+            results.append({
+                "filename": file.filename,
+                "error": "Unsupported image format"
+            })
+            continue
+
+        result_id = str(uuid.uuid4())
+
+        image_path = os.path.join(
+            UPLOAD_DIR,
+            result_id + extension
+        )
+
+        content = await file.read()
+
+        if len(content) > 10 * 1024 * 1024:
+            results.append({
+                "filename": file.filename,
+                "error": "Image exceeds 10 MB"
+            })
+            continue
+
+        with open(image_path, "wb") as image:
+            image.write(content)
+
+        try:
+            ocr_lines = extract_text(image_path)
+
+            student = extract_student(ocr_lines, image_path=image_path)
+
+            norm_name = normalize_name(student.get("student_name"))
+            if norm_name and norm_name in existing_names:
+                if os.path.exists(image_path):
+                    os.remove(image_path)
+                results.append({
+                    "filename": file.filename,
+                    "error": f"Duplicate student name: {student.get('student_name')}"
+                })
+                continue
+
+            if norm_name:
+                existing_names.add(norm_name)
+
+            student["id"] = result_id
+            student["image_name"] = file.filename
+
+            with get_connection() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO results
+                    (id, image_name, image_path, student_data)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        result_id,
+                        file.filename,
+                        image_path,
+                        json.dumps(student)
+                    )
+                )
+
+            results.append(student)
+
+        except Exception as error:
+            results.append({
+                "filename": file.filename,
+                "error": str(error)
+            })
+
+    return {
+        "total_uploaded": len(files),
+        "results": results
+    }
+
+
+@app.get("/api/results")
+def get_results():
+
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT student_data FROM results"
+        ).fetchall()
+
+    students = [
+        json.loads(row[0])
+        for row in rows
+    ]
+
+    return {
+        "total": len(students),
+        "ict_students": sum(
+            1 for s in students if s.get("has_ict")
+        ),
+        "results": students
+    }
+
+
+@app.delete("/api/results")
+def clear_results():
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT image_path FROM results"
+        ).fetchall()
+        conn.execute("DELETE FROM results")
+
+    for (image_path,) in rows:
+        for path in [image_path, f"{image_path}_processed.png", f"{image_path}_processed.jpg"]:
+            if path and os.path.exists(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
+    return {"message": "All results cleared"}
+
+
+@app.get("/api/dashboard")
+def dashboard():
+
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT student_data FROM results"
+        ).fetchall()
+
+    students = [
+        json.loads(row[0]) for row in rows
+    ]
+
+    grades = ["A", "B", "C", "S", "F"]
+
+    return {
+        "total_results": len(students),
+        "ict_students": sum(
+            1 for s in students if s.get("has_ict")
+        ),
+        "non_ict_students": sum(
+            1 for s in students if not s.get("has_ict")
+        ),
+        "grades": {
+            grade: sum(
+                1 for s in students
+                if s.get("ict_grade") == grade
+            )
+            for grade in grades
+        }
+    }
+
+
+@app.get("/api/export")
+def export_results():
+
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT student_data FROM results"
+        ).fetchall()
+
+    students = [
+        json.loads(row[0]) for row in rows
+    ]
+
+    output_path = os.path.join(
+        EXPORT_DIR,
+        "Sri_Lanka_AL_2025_ICT_Results.xlsx"
+    )
+
+    generate_excel(students, output_path)
+
+    return FileResponse(
+        output_path,
+        filename="Sri_Lanka_AL_2025_ICT_Results.xlsx",
+        media_type=(
+            "application/vnd.openxmlformats-officedocument."
+            "spreadsheetml.sheet"
+        )
+    )
