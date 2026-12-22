@@ -3,9 +3,13 @@ services:
     build: ./backend
     ports:
       - "8000:8000"
+    environment:
+      - SCREENSHOT_WATCH_DIR=/app/screenshots
     volumes:
       - ./backend/uploads:/app/uploads
       - ./backend/exports:/app/exports
+      - C:/Users/USER/Pictures/Screenshots:/app/screenshots:ro
+      - paddleocr_cache:/root/.paddleocr
 
   frontend:
     build:
@@ -16,3 +20,6 @@ services:
       - "3000:3000"
     depends_on:
       - backend
+
+volumes:
+  paddleocr_cache:

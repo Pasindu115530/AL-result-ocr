@@ -36,8 +36,22 @@ class ScreenshotWatcher:
         self.upload_dir = upload_dir
         self.get_connection = get_connection
         self.normalize_name = normalize_name
-        self.watch_dir = watch_dir or os.path.join(
-            os.path.expanduser("~"), "Pictures", "Screenshots"
+
+        home = os.path.expanduser("~")
+        env_watch_dir = os.environ.get("SCREENSHOT_WATCH_DIR")
+        candidate_dirs = [
+            watch_dir,
+            env_watch_dir,
+            os.path.join(home, "Pictures", "Screenshots"),
+            os.path.join(home, "OneDrive", "Pictures", "Screenshots"),
+        ]
+        self.watch_dirs: list[str] = []
+        for d in candidate_dirs:
+            if d and d not in self.watch_dirs:
+                self.watch_dirs.append(d)
+        self.watch_dir = next(
+            (d for d in self.watch_dirs if os.path.isdir(d)),
+            self.watch_dirs[0],
         )
 
         self._lock = threading.Lock()
@@ -53,13 +67,14 @@ class ScreenshotWatcher:
     def _snapshot_initial_state(self) -> None:
         """Record existing clipboard image and folder files so we only process NEW screenshots."""
         self._seen_files.clear()
-        if os.path.isdir(self.watch_dir):
-            try:
-                for name in os.listdir(self.watch_dir):
-                    if name.lower().endswith((".png", ".jpg", ".jpeg")):
-                        self._seen_files.add(name)
-            except OSError:
-                pass
+        for folder in self.watch_dirs:
+            if os.path.isdir(folder):
+                try:
+                    for name in os.listdir(folder):
+                        if name.lower().endswith((".png", ".jpg", ".jpeg")):
+                            self._seen_files.add(os.path.join(folder, name))
+                except OSError:
+                    pass
 
         # Ignore whatever image is already in clipboard before watch mode started
         clip_bytes = self._grab_clipboard_png_bytes()
@@ -180,17 +195,19 @@ class ScreenshotWatcher:
                 ts = datetime.now().strftime("%Y%m%d_%H%M%S")
                 self._process_image_bytes(clip_bytes, f"clipboard_{ts}.png", ".png")
 
-            # 2. Check Screenshots folder for newly saved files
-            if os.path.isdir(self.watch_dir):
+            # 2. Check all Screenshots folders for newly saved files
+            for folder in self.watch_dirs:
+                if not os.path.isdir(folder):
+                    continue
                 try:
-                    for name in sorted(os.listdir(self.watch_dir)):
-                        if name in self._seen_files:
+                    for name in sorted(os.listdir(folder)):
+                        full_path = os.path.join(folder, name)
+                        if full_path in self._seen_files:
                             continue
                         ext = os.path.splitext(name)[1].lower()
                         if ext not in (".png", ".jpg", ".jpeg"):
                             continue
-                        self._seen_files.add(name)
-                        full_path = os.path.join(self.watch_dir, name)
+                        self._seen_files.add(full_path)
                         # Brief wait so Windows finishes flushing the file
                         time.sleep(0.4)
                         try:

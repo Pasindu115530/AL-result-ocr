@@ -11,6 +11,11 @@ from app.ocr import extract_text
 from app.extractor import extract_student
 from app.excel import generate_excel
 from app.watcher import ScreenshotWatcher
+from app.roster import (
+    compute_roster_breakdown,
+    generate_missing_excel,
+    parse_roster_file,
+)
 
 
 app = FastAPI(
@@ -54,6 +59,15 @@ def initialize_database():
                 image_path TEXT,
                 student_data TEXT NOT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS student_roster (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                filename TEXT NOT NULL,
+                headers TEXT NOT NULL,
+                rows TEXT NOT NULL,
+                uploaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
 
@@ -317,4 +331,116 @@ def export_results():
             "application/vnd.openxmlformats-officedocument."
             "spreadsheetml.sheet"
         )
+    )
+
+
+def _get_roster_status_payload():
+    with get_connection() as conn:
+        roster_row = conn.execute(
+            "SELECT filename, headers, rows FROM student_roster WHERE id = 1"
+        ).fetchone()
+        result_rows = conn.execute("SELECT student_data FROM results").fetchall()
+
+    if not roster_row:
+        return {
+            "loaded": False,
+            "filename": None,
+            "nic_column": None,
+            "total_students": 0,
+            "matched_count": 0,
+            "null_nic_count": 0,
+            "missing_ss_count": 0,
+        }
+
+    filename, headers_json, rows_json = roster_row
+    headers = json.loads(headers_json)
+    rows = json.loads(rows_json)
+    extracted = [json.loads(r[0]) for r in result_rows]
+    breakdown = compute_roster_breakdown(headers, rows, extracted)
+
+    return {
+        "loaded": True,
+        "filename": filename,
+        "nic_column": breakdown["nic_column"],
+        "total_students": breakdown["total_students"],
+        "matched_count": breakdown["matched_count"],
+        "null_nic_count": breakdown["null_nic_count"],
+        "missing_ss_count": breakdown["missing_ss_count"],
+    }
+
+
+@app.post("/api/roster/upload")
+async def upload_roster(file: UploadFile = File(...)):
+    content = await file.read()
+    try:
+        headers, rows = parse_roster_file(file.filename or "", content)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to read sheet: {exc}")
+
+    if not headers or not rows:
+        raise HTTPException(status_code=400, detail="Uploaded sheet has no data rows.")
+
+    with get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO student_roster (id, filename, headers, rows)
+            VALUES (1, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                filename = excluded.filename,
+                headers = excluded.headers,
+                rows = excluded.rows,
+                uploaded_at = CURRENT_TIMESTAMP
+            """,
+            (file.filename or "students.xlsx", json.dumps(headers), json.dumps(rows)),
+        )
+
+    return _get_roster_status_payload()
+
+
+@app.get("/api/roster/status")
+def get_roster_status():
+    return _get_roster_status_payload()
+
+
+@app.delete("/api/roster")
+def clear_roster():
+    with get_connection() as conn:
+        conn.execute("DELETE FROM student_roster WHERE id = 1")
+    return {"message": "Student sheet cleared"}
+
+
+@app.get("/api/roster/export-missing")
+def export_missing_students():
+    with get_connection() as conn:
+        roster_row = conn.execute(
+            "SELECT filename, headers, rows FROM student_roster WHERE id = 1"
+        ).fetchone()
+        result_rows = conn.execute("SELECT student_data FROM results").fetchall()
+
+    if not roster_row:
+        raise HTTPException(status_code=404, detail="No student sheet uploaded yet.")
+
+    _, headers_json, rows_json = roster_row
+    headers = json.loads(headers_json)
+    rows = json.loads(rows_json)
+    extracted = [json.loads(r[0]) for r in result_rows]
+    breakdown = compute_roster_breakdown(headers, rows, extracted)
+
+    output_path = os.path.join(EXPORT_DIR, "Missing_Students_Report.xlsx")
+    generate_missing_excel(
+        headers,
+        breakdown["null_nic_rows"],
+        breakdown["missing_ss_rows"],
+        output_path,
+    )
+
+    return FileResponse(
+        output_path,
+        filename="Missing_Students_Report.xlsx",
+        media_type=(
+            "application/vnd.openxmlformats-officedocument."
+            "spreadsheetml.sheet"
+        ),
     )
