@@ -12,8 +12,10 @@ from app.extractor import extract_student
 from app.excel import generate_excel
 from app.watcher import ScreenshotWatcher
 from app.roster import (
+    build_nic_to_district_map,
     compute_roster_breakdown,
     generate_missing_excel,
+    normalize_nic,
     parse_roster_file,
 )
 
@@ -210,6 +212,28 @@ async def upload_results(
     }
 
 
+def _enrich_students_with_roster_district(students: list[dict]) -> list[dict]:
+    with get_connection() as conn:
+        roster_row = conn.execute(
+            "SELECT headers, rows FROM student_roster WHERE id = 1"
+        ).fetchone()
+    if not roster_row:
+        return students
+
+    headers = json.loads(roster_row[0])
+    rows = json.loads(roster_row[1])
+    nic_to_district = build_nic_to_district_map(headers, rows)
+    if not nic_to_district:
+        return students
+
+    for st in students:
+        if not (st.get("district") or "").strip():
+            nic = normalize_nic(st.get("nic_number"))
+            if nic and nic in nic_to_district:
+                st["district"] = nic_to_district[nic]
+    return students
+
+
 @app.get("/api/results")
 def get_results():
 
@@ -218,10 +242,10 @@ def get_results():
             "SELECT student_data FROM results"
         ).fetchall()
 
-    students = [
+    students = _enrich_students_with_roster_district([
         json.loads(row[0])
         for row in rows
-    ]
+    ])
 
     return {
         "total": len(students),
@@ -313,9 +337,9 @@ def export_results():
             "SELECT student_data FROM results"
         ).fetchall()
 
-    students = [
+    students = _enrich_students_with_roster_district([
         json.loads(row[0]) for row in rows
-    ]
+    ])
 
     output_path = os.path.join(
         EXPORT_DIR,

@@ -85,6 +85,34 @@ def find_nic_column(headers: list[str]) -> str:
     return ""
 
 
+def find_district_column(headers: list[str]) -> str:
+    preferred = ["district", "student_district", "exam_district"]
+    lower_map = {h.strip().lower(): h for h in headers}
+    for key in preferred:
+        if key in lower_map:
+            return lower_map[key]
+    for h in headers:
+        if "district" in h.strip().lower():
+            return h
+    return ""
+
+
+def build_nic_to_district_map(
+    headers: list[str], rows: list[dict[str, str]]
+) -> dict[str, str]:
+    nic_col = find_nic_column(headers)
+    dist_col = find_district_column(headers)
+    if not nic_col or not dist_col:
+        return {}
+    mapping: dict[str, str] = {}
+    for row in rows:
+        nic = normalize_nic(row.get(nic_col, ""))
+        dist = _clean_cell_value(row.get(dist_col, ""))
+        if nic and dist:
+            mapping[nic] = dist
+    return mapping
+
+
 def compute_roster_breakdown(
     headers: list[str],
     rows: list[dict[str, str]],
