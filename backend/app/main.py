@@ -10,6 +10,7 @@ from fastapi.responses import FileResponse
 from app.ocr import extract_text
 from app.extractor import extract_student
 from app.excel import generate_excel
+from app.watcher import ScreenshotWatcher
 
 
 app = FastAPI(
@@ -72,6 +73,28 @@ def normalize_name(name):
     if not name:
         return ""
     return " ".join(str(name).strip().upper().split())
+
+
+screenshot_watcher = ScreenshotWatcher(
+    upload_dir=UPLOAD_DIR,
+    get_connection=get_connection,
+    normalize_name=normalize_name,
+)
+
+
+@app.post("/api/watch/start")
+def start_watch():
+    return screenshot_watcher.start()
+
+
+@app.post("/api/watch/stop")
+def stop_watch():
+    return screenshot_watcher.stop()
+
+
+@app.get("/api/watch/status")
+def watch_status():
+    return screenshot_watcher.status()
 
 
 @app.post("/api/upload")
@@ -193,6 +216,28 @@ def get_results():
         ),
         "results": students
     }
+
+
+@app.delete("/api/results/{result_id}")
+def delete_single_result(result_id: str):
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT image_path FROM results WHERE id = ?",
+            (result_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Result not found")
+        conn.execute("DELETE FROM results WHERE id = ?", (result_id,))
+
+    image_path = row[0]
+    for path in [image_path, f"{image_path}_processed.png", f"{image_path}_processed.jpg"]:
+        if path and os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    return {"message": "Result deleted", "id": result_id}
 
 
 @app.delete("/api/results")
